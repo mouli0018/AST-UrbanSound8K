@@ -1,0 +1,25 @@
+# Dataset & caches (too large for git)
+datasets/
+UrbanSound8K/
+*.npy
+*.tar.gz
+*.part
+
+# Generated outputs
+paper_outputs/
+ast-urbansound8k-finetuned/
+*.wav
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS
+Thumbs.db
+.DS_Store

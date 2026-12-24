@@ -1,0 +1,11 @@
+torch
+transformers
+accelerate
+soundfile
+librosa
+pandas
+scikit-learn
+matplotlib
+requests
+tqdm
+numpy
