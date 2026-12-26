@@ -6,8 +6,9 @@ UrbanSound8K/
 *.part
 
 # Generated outputs
-paper_outputs/
-ast-urbansound8k-finetuned/
+paper_outputs*/
+ast-urbansound8k-finetuned*/
+checkpoints*/
 *.wav
 
 # Jupyter
