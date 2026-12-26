@@ -28,12 +28,14 @@ Or simply run the first cell of the notebook, which installs dependencies via `%
 | Notebook | Purpose |
 |---|---|
 | `Dataset_prerocessing.ipynb` | Downloads UrbanSound8K, extracts AST features and writes `fold*_processed.pt` files |
-| `AST_UrbanSound8K_resumable.ipynb` | **Main training notebook** — resumable training on the preprocessed `.pt` folds (folds 2–9 train, fold 1 validation, fold 10 test) with overfitting regularisation |
+| `AST_UrbanSound8K_resumable.ipynb` | **Main training notebook** — resumable training on the preprocessed `.pt` folds (folds 2–5 train, fold 1 validation, fold 10 test) with overfitting regularisation |
 | `AST_UrbanSound8K_Jupyter.ipynb` | Original 10-fold cross-validation notebook (WIP) |
 
 ### `AST_UrbanSound8K_resumable.ipynb`
 
 Consumes the `fold*_processed.pt` files produced by `Dataset_prerocessing.ipynb`. Point `DATA_DIR` (section 3) at the folder that contains them, or set the `AST_DATA_DIR` environment variable. The default is `C:/Users/mouli/Downloads/UrbanSound8K_Preprocessed`.
+
+**Faster recipe:** trains on 4 folds (2–5, ~3.7k clips) for at most 8 epochs (reduced from all 8 training folds and 15 epochs). Validation stays on fold 1 and the test set stays fold 10, so results remain directly comparable with the full-data runs. For an even shorter run, shrink `FOLDS["train"]` or `EPOCHS` in the config cell (use a new, empty `CHECKPOINT_DIR` when you change them).
 
 **Pause / resume:** press the notebook **Interrupt** button once — the current batch finishes, a checkpoint is saved and the cell stops. Run all cells again with `RESUME_TRAINING = True` and training continues from the same batch (bit-identical to an uninterrupted run). Checkpoints are written to `checkpoints_v2/`; `best_model.pt` holds the best fold-1 accuracy model. A run that has already finished is loaded, not retrained.
 
@@ -51,7 +53,8 @@ Consumes the `fold*_processed.pt` files produced by `Dataset_prerocessing.ipynb`
 | `CLIP_GRAD_NORM` | `1.0` | Gradient clipping |
 | `WEIGHT_DECAY` | `1e-2` | AdamW weight decay (was `1e-4`) |
 | `EARLY_STOP_PATIENCE` | `3` | Stop after 3 epochs without fold-1 accuracy improvement (0 disables) |
-| `EPOCHS` | `15` | Maximum epochs; early stopping usually ends sooner |
+| `FOLDS["train"]` | `2–5` (`list(range(2, 6))`) | 4 training folds, ~3,700 clips; validation = fold 1, test = fold 10 |
+| `EPOCHS` | `8` | Maximum epochs (reduced from 15); early stopping usually ends sooner |
 | `LR` | `1e-5` | Learning rate |
 | `RUN_TEST_EVALUATION` | `True` | After training, export the best model and evaluate fold 10 |
 
