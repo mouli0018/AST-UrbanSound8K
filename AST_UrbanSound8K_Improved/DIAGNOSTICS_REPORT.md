@@ -73,3 +73,18 @@ A combined paper: *"Padding artifacts dominate AST audio-event classifiers: diag
 3. Add class-weighted loss + a moderate regularization stack (F4 regime).
 4. Build the padding-artifact ablation (the novelty centerpiece).
 5. Measure real latency/VRAM/energy on the RTX 5050.
+
+---
+
+## 6. Build status (updated 2026-12-29, evening)
+
+**Done**
+- Data pipeline: 40 variant feature files (folds 1–10 × filler/meanfill/edge/globalmean; 31,436 clips; 18.3 GB), verification PASS. Leakage check: fold 1 contaminated (91/873 fsIDs overlap training folds 2–9) → clean validation subset of 782 clips; fold 10 (test) clean. Split files written.
+- Improved protocol implemented in `ast_lib.py` + `04_run_ablation.py`: the F4 moderate regime (wd 2e-3, dropout 0.05, smoothing 0.05, mixup 0.12, SpecAugment on, patience 6, 15 epochs, cosine LR, macro-F1 selection on the leakage-free val fold, class-weighted loss).
+- Smoke test passed end-to-end (`fit()` → `evaluate()` → `result.json`) and fixed two real bugs: an `evaluate()` batch unpack and a transformers-5.x checkpointing-deprecation shim.
+- `05_measure_latency_vram.py` (real latency/VRAM/energy on the RTX 5050) and `06_aggregate_results.py` (paper tables from per-arm `result.json`) are built and compile-checked.
+- `run_grid_solo.bat`: one-click launcher for solo runs with Strata off — checks ≥4 GB free VRAM, runs the 8-arm grid with the full-GPU protocol (AdamW, no gradient checkpointing, batch 8 × accum 2), retries crashed attempts up to 8 times, then aggregates (06) and measures hardware numbers per arm (05).
+
+**Pending**
+- The 8-arm ablation grid itself: an unattended launch (12/29 05:38) was killed by a machine reboot (17:43); only `filler_seed42` epoch 2 survived. **Re-launch via `run_grid_solo.bat` with Strata off.** Config changes (e.g., Adafactor→AdamW) now auto-archive stale checkpoints instead of crashing, so the surviving artifacts do not block the re-run.
+- After the grid: fill the ablation table + hardware measurements into the paper draft. The honest-results note applies: if `meanfill` does not beat `filler` across seeds, report the ablation as-is — the artifact analysis, the leakage-controlled protocol, and the real hardware measurements are publishable on their own.

@@ -23,6 +23,7 @@ import os
 import json
 import random
 import signal
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -536,20 +537,35 @@ def fit(cfg: TrainConfig, device: torch.device,
                 for k in sorted(set(meta_saved) | set(meta_now))
                 if meta_saved.get(k) != meta_now.get(k)}
         if diff:
-            raise ValueError(f"Checkpoint does not match this run config: {diff}")
-        model.load_state_dict(ckpt["model_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        scaler.load_state_dict(ckpt["scaler_state_dict"])
-        completed = ckpt["epoch"]
-        best_metric, best_epoch = ckpt["best_val_macro_f1"], ckpt["best_epoch"]
-        epochs_without_improvement = ckpt.get("epochs_without_improvement", 0)
-        finished = bool(ckpt.get("finished", False))
-        history = ckpt["history"]
-        if ckpt_path == int_ckpt:
-            print(f"Resumed from INTERRUPT checkpoint: re-running epoch {completed + 1} from scratch.")
+            # The run config changed since these checkpoints were written (e.g.
+            # switching optimizer, batch size or gradient checkpointing): their
+            # optimizer state and LR schedule belong to the old config and
+            # cannot be resumed.  Archive the stale files (renamed, kept on
+            # disk) and start this arm from scratch instead of crashing.
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            print("WARNING: run config changed - archiving stale checkpoints:")
+            for k, (old, new) in sorted(diff.items()):
+                print(f"    {k}: {old!r} -> {new!r}")
+            for p in (last_ckpt, int_ckpt, best_ckpt):
+                if p.exists():
+                    stale = p.with_name(p.name + f".stale_{stamp}")
+                    os.replace(p, stale)
+                    print(f"    {p.name} -> {stale.name}")
+            print("    Starting this arm from scratch (stale files kept on disk).")
         else:
-            print(f"Resumed from {ckpt_path.name}: {completed} epoch(s) done.")
+            model.load_state_dict(ckpt["model_state_dict"])
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            scaler.load_state_dict(ckpt["scaler_state_dict"])
+            completed = ckpt["epoch"]
+            best_metric, best_epoch = ckpt["best_val_macro_f1"], ckpt["best_epoch"]
+            epochs_without_improvement = ckpt.get("epochs_without_improvement", 0)
+            finished = bool(ckpt.get("finished", False))
+            history = ckpt["history"]
+            if ckpt_path == int_ckpt:
+                print(f"Resumed from INTERRUPT checkpoint: re-running epoch {completed + 1} from scratch.")
+            else:
+                print(f"Resumed from {ckpt_path.name}: {completed} epoch(s) done.")
 
     def ckpt_dict():
         return {

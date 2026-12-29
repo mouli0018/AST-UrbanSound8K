@@ -128,7 +128,7 @@ def main():
     for v, s in grid:
         print(f"  {v:11s} seed {s}")
     if args.dry_run:
-        print("\n(dry run — nothing executed)")
+        print("\n(dry run - nothing executed)")
         return
 
     args.out_root.mkdir(parents=True, exist_ok=True)

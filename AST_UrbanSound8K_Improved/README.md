@@ -14,6 +14,13 @@ rejections; the original files are **untouched** — everything here is additive
 | **F4 — Run 2 underfit** | Heavy regularization → train acc 0.85, early-stopped ep 7, best val 0.7973. |
 | **F5 — Wrong folds/epochs** | The notebook was edited to folds 2–5 / 8 epochs (a regression) and never re-run; the intended protocol was folds 2–9 / 15 epochs. |
 
+## Status (2026-12-29)
+
+- **Data pipeline: done and verified.** 40 preprocessed variant files (folds 1–10 × 4 padding variants, 31,436 clips, 18.3 GB); leakage-free splits written (`leak_check.py`: fold 1 shared 91/873 fsIDs with training folds → clean subset of 782 used for validation; fold 10 clean).
+- **Smoke test: passed.** Validated the full `fit()` → `evaluate()` → `result.json` path end-to-end; fixed two real bugs found by it (an `evaluate()` batch unpack; a transformers-5.x gradient-checkpointing deprecation shim).
+- **Grid: not yet complete.** An unattended 8-arm launch (12/29 05:38) was killed by a machine reboot at 17:43; `filler_seed42` reached epoch 2 only. Stale checkpoints from a superseded config are now **auto-archived** (renamed `.stale_*`, kept on disk) instead of crashing, so re-running with different flags starts cleanly — no manual cleanup needed.
+- **To run:** turn Strata off, then double-click `run_grid_solo.bat`. Expect ~2–3 days for all 8 arms on this GPU (early stopping may shorten it). Results land in `ablation_runs\<variant>_seed<seed>\`.
+
 ## The novelty
 
 1. **Content-aware padding** — replace the 61% artificial pad band with a spectrally
@@ -37,11 +44,22 @@ python 02_split_files.py
 # 3. Train the improved model (interactive notebook)
 jupyter notebook 03_train_ast_improved.ipynb
 
-# 4. Full padding ablation × multi-seed grid (overnight)
-python 04_run_ablation.py --variants filler meanfill edge globalmean --seeds 42 43
+# 4. Full padding ablation × multi-seed grid (overnight).
+#    With Strata ON (~1.4 GB free GPU) the defaults are already memory-safe
+#    (Adafactor + gradient checkpointing, batch 4 × accum 4):
+python 04_run_ablation.py --variants filler meanfill edge globalmean --seeds 42 43 --skip-existing
 
-# 5. Real latency / VRAM / energy measurements
-python 05_measure_latency_vram.py --model-dir ./ast-urbansound8k-improved
+#    With Strata OFF (full GPU), just double-click run_grid_solo.bat:
+#    checks VRAM, runs all 8 arms with the fast path (AdamW, batch 8 × 2,
+#    resumable + retried), then aggregates tables (06) and measures hardware
+#    numbers per arm (05).  Equivalent manual commands:
+python 04_run_ablation.py --optimizer adamw --no-grad-checkpointing --batch-size 8 --grad-accum 2 --skip-existing
+
+# 5. Aggregate the grid into paper tables (csv / md / json)
+python 06_aggregate_results.py --out-root ablation_runs
+
+# 6. Real latency / VRAM / energy on a trained arm
+python 05_measure_latency_vram.py --model-dir ablation_runs\meanfill_seed42\model --variant meanfill --out ablation_runs\meanfill_seed42\latency_report.json
 ```
 
 ## Files
@@ -55,6 +73,8 @@ python 05_measure_latency_vram.py --model-dir ./ast-urbansound8k-improved
 | `03_train_ast_improved.ipynb` | Thin, auditable driver: folds 2–9, 15 epochs, moderate regularization, `meanfill`, macro-F1 selection |
 | `04_run_ablation.py` | Headless variant × seed grid; resumable; writes `ablation_summary.csv/json` |
 | `05_measure_latency_vram.py` | Real GPU latency / VRAM / power / energy-per-clip |
+| `06_aggregate_results.py` | Aggregates per-arm `result.json` into paper-ready tables (csv / md / json) |
+| `run_grid_solo.bat` | One-click full-GPU grid launcher (Strata off): VRAM check → resumable 8-arm grid with retries → `06` tables → `05` hardware measurements |
 
 ## Training protocol (the "moderate regime")
 
@@ -68,6 +88,7 @@ Sits between the two observed failure modes (run 1 overfit, run 2 underfit):
 - **Loss:** class-weighted soft cross-entropy (inverse-frequency, normalized to mean 1)
 - **Selection:** best epoch on **val macro-F1** (leakage-free); early-stop patience 6
 - **Checkpointing:** every epoch boundary; auto-resume on interrupt
+- **Optimizer (machine-dependent):** AdamW on a full GPU (`run_grid_solo.bat`); Adafactor + gradient checkpointing at batch 4 × 4 when the GPU is shared (~1.4 GB free). Every arm uses the same optimizer, so the padding comparison stays fair.
 
 ## Padding variants
 
