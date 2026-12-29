@@ -17,8 +17,7 @@ aggregated and missing ones are listed at the end.
 Usage
 -----
   python 06_aggregate_results.py --out-root ablation_runs
-  python 06_aggregate_results.py --out-root ablation_runs \
-      --variants filler meanfill edge globalmean --seeds 42 43
+  python 06_aggregate_results.py --out-root ablation_runs --variants filler nopad --seeds 42 43
 """
 from __future__ import annotations
 
@@ -73,8 +72,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out-root", type=Path, default=Path("./ablation_runs"))
-    ap.add_argument("--variants", nargs="+",
-                    default=["filler", "meanfill", "edge", "globalmean"],
+    ap.add_argument("--variants", nargs="+", default=list(ast_lib.ALL_VARIANTS),
                     help="expected grid axes (for the completeness check)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
     ap.add_argument("--baseline", default="filler",

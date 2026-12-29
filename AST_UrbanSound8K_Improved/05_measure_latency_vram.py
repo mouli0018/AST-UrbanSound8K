@@ -93,42 +93,56 @@ def measure(model, inputs_by_batch, device, iters, warmup):
     All forwards run under torch.no_grad(): inference VRAM and latency must
     not include backward-graph construction.  `windows[bs]` is the wall-clock
     interval of each batch-size block, used to attribute power samples.
+    On CPU (no CUDA) timing falls back to wall-clock perf_counter and no CUDA
+    event/synchronize calls are made.
     """
+    use_cuda = device.type == "cuda" and torch.cuda.is_available()
     results = {}
     windows = {}
     for bs, inputs in inputs_by_batch.items():
         # warmup
         for _ in range(warmup):
             with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float16,
-                                                 enabled=device.type == "cuda"):
+                                                 enabled=use_cuda):
                 model(input_values=inputs)
-        torch.cuda.synchronize()
+        if use_cuda:
+            torch.cuda.synchronize()
 
-        # timed: GPU events per iteration
+        # timed: GPU events per iteration on CUDA, perf_counter on CPU
         latencies = []
         t_wall0 = time.perf_counter()
         for _ in range(iters):
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float16,
-                                                 enabled=device.type == "cuda"):
-                model(input_values=inputs)
-            end.record()
-            torch.cuda.synchronize()
-            latencies.append(start.elapsed_time(end))  # ms
+            if use_cuda:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float16,
+                                                     enabled=True):
+                    model(input_values=inputs)
+                end.record()
+                torch.cuda.synchronize()
+                latencies.append(start.elapsed_time(end))  # ms
+            else:
+                t0 = time.perf_counter()
+                with torch.no_grad():
+                    model(input_values=inputs)
+                latencies.append((time.perf_counter() - t0) * 1000)  # ms
         t_wall1 = time.perf_counter()
         windows[bs] = (t_wall0, t_wall1)
         wall_per_iter = (t_wall1 - t_wall0) / iters * 1000  # ms
 
         lat = np.array(latencies)
         results[f"batch_{bs}"] = {
-            "gpu_ms_mean": round(float(lat.mean()), 3),
-            "gpu_ms_std": round(float(lat.std()), 3),
-            "gpu_ms_p50": round(float(np.percentile(lat, 50)), 3),
-            "gpu_ms_p95": round(float(np.percentile(lat, 95)), 3),
+            "gpu_ms_mean": round(float(lat.mean()), 3) if use_cuda else None,
+            "gpu_ms_std": round(float(lat.std()), 3) if use_cuda else None,
+            "gpu_ms_p50": round(float(np.percentile(lat, 50)), 3) if use_cuda else None,
+            "gpu_ms_p95": round(float(np.percentile(lat, 95)), 3) if use_cuda else None,
+            "device_ms_mean": round(float(lat.mean()), 3),
+            "device_ms_std": round(float(lat.std()), 3),
+            "device_ms_p50": round(float(np.percentile(lat, 50)), 3),
+            "device_ms_p95": round(float(np.percentile(lat, 95)), 3),
             "wall_ms_mean": round(wall_per_iter, 3),
-            "throughput_clips_per_s": round(bs / (lat.mean() / 1000), 1),
+            "throughput_clips_per_s": round(bs / (float(lat.mean()) / 1000), 1),
             "iters": iters,
         }
     return results, windows
@@ -140,8 +154,9 @@ def main():
     ap.add_argument("--model-dir", type=Path,
                     default=Path("./ast-urbansound8k-improved"))
     ap.add_argument("--data-dir", type=Path, default=ast_lib.DEFAULT_IMPROVED_DIR)
-    ap.add_argument("--variant", default="meanfill",
-                    help="feature variant to pull realistic test inputs from")
+    ap.add_argument("--variant", default=None,
+                    help="feature variant to pull realistic test inputs from "
+                         "(default: inferred from <variant>_seed<k>/model, else meanfill)")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 8])
@@ -150,6 +165,13 @@ def main():
 
     if not args.model_dir.is_dir():
         ap.error(f"model dir not found: {args.model_dir.resolve()}")
+
+    if args.variant is None:
+        run_name = args.model_dir.parent.name if args.model_dir.name == "model" else args.model_dir.name
+        args.variant = run_name.rsplit("_seed", 1)[0] if "_seed" in run_name else "meanfill"
+        if args.variant not in ast_lib.ALL_VARIANTS and args.variant != "original":
+            args.variant = "meanfill"
+        print(f"feature variant inferred from model dir: {args.variant}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device: {device}" + (f" | {torch.cuda.get_device_name(0)}" if device.type == "cuda" else ""))
@@ -161,28 +183,35 @@ def main():
     model.to(device)
     model.eval()
 
-    # realistic inputs from the test fold
+    # realistic inputs from the test fold; crop to the model's input length
+    # (e.g. 398 frames for the no-padding "nopad" model, 1024 otherwise)
+    input_frames = int(getattr(model.config, "max_length", 1024))
+    feature_variant = "filler" if args.variant in ("nopad", "short") else args.variant
     test_ds = ast_lib.SavedFoldDataset(
-        ast_lib.resolve_feature_file(args.data_dir, args.variant, 10), 10)
+        ast_lib.resolve_feature_file(args.data_dir, feature_variant, 10), 10)
     inputs_by_batch = {}
     for bs in args.batch_sizes:
         idx = np.arange(min(bs, len(test_ds)))
-        inputs_by_batch[bs] = test_ds.features[torch.from_numpy(idx)].to(device)
+        feats = test_ds.features[torch.from_numpy(idx)]
+        if input_frames < feats.shape[1]:
+            feats = feats[:, :input_frames]
+        inputs_by_batch[bs] = feats.to(device)
 
     # model size + params
     total_params = sum(p.numel() for p in model.parameters())
     size_mb = sum(f.stat().st_size for f in args.model_dir.iterdir() if f.is_file()) / 1e6
 
+    use_cuda = device.type == "cuda" and torch.cuda.is_available()
     # VRAM baseline (model loaded)
-    if device.type == "cuda":
+    baseline_vram_mb = None
+    if use_cuda:
         torch.cuda.reset_peak_memory_stats()
         baseline_vram_mb = torch.cuda.memory_allocated() / 1e6
 
-    # ---- benchmark with power sampling ----
-    with PowerSampler() as sampler:
-        timing, windows = measure(model, inputs_by_batch, device, args.iters, args.warmup)
-
-    if device.type == "cuda":
+    # ---- benchmark with power sampling (CUDA only) ----
+    if use_cuda:
+        with PowerSampler() as sampler:
+            timing, windows = measure(model, inputs_by_batch, device, args.iters, args.warmup)
         peak_vram_mb = torch.cuda.max_memory_allocated() / 1e6
         # energy per clip: mean power over the batch-1 window x time per clip.
         # E[J] = P[W] x t[s]; t[s] = gpu_ms_mean / 1000.
@@ -193,20 +222,23 @@ def main():
         if mean_power is not None and b1.get("gpu_ms_mean"):
             energy_per_clip_j = mean_power * b1["gpu_ms_mean"] / 1000  # J
     else:
+        timing, windows = measure(model, inputs_by_batch, device, args.iters, args.warmup)
         peak_vram_mb = None
         mean_power = None
         energy_per_clip_j = None
 
     report = {
-        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "gpu": torch.cuda.get_device_name(0) if use_cuda else "cpu",
+        "device": str(device),
         "model_dir": str(args.model_dir),
         "model_size_MB": round(size_mb, 1),
         "total_parameters": total_params,
+        "input_frames": input_frames,
         "batch_sizes": args.batch_sizes,
         "iters": args.iters,
         "warmup": args.warmup,
-        "baseline_vram_MB": round(baseline_vram_mb, 1) if device.type == "cuda" else None,
-        "peak_vram_MB": round(peak_vram_mb, 1) if device.type == "cuda" else None,
+        "baseline_vram_MB": round(baseline_vram_mb, 1) if use_cuda else None,
+        "peak_vram_MB": round(peak_vram_mb, 1) if use_cuda else None,
         "mean_power_W": round(mean_power, 1) if mean_power is not None else None,
         "energy_per_clip_mJ": round(energy_per_clip_j * 1000, 3) if energy_per_clip_j is not None else None,
         "timing": timing,
@@ -225,11 +257,12 @@ def main():
     print(f"peak VRAM      : {report['peak_vram_MB']} MB (during inference)")
     print(f"mean power     : {report['mean_power_W']} W")
     print(f"energy / clip  : {report['energy_per_clip_mJ']} mJ")
-    print(f"\n{'batch':>6} | {'gpu ms (mean)':>13} | {'p50':>7} | {'p95':>7} | {'clips/s':>8}")
+    ms_label = "gpu ms (mean)" if use_cuda else "cpu ms (mean)"
+    print(f"\n{'batch':>6} | {ms_label:>13} | {'p50':>7} | {'p95':>7} | {'clips/s':>8}")
     for bs in args.batch_sizes:
         t = timing[f"batch_{bs}"]
-        print(f"{bs:>6} | {t['gpu_ms_mean']:>13.3f} | {t['gpu_ms_p50']:>7.3f} | "
-              f"{t['gpu_ms_p95']:>7.3f} | {t['throughput_clips_per_s']:>8.1f}")
+        print(f"{bs:>6} | {t['device_ms_mean']:>13.3f} | {t['device_ms_p50']:>7.3f} | "
+              f"{t['device_ms_p95']:>7.3f} | {t['throughput_clips_per_s']:>8.1f}")
     print(f"\nReport: {args.out.resolve()}")
 
 

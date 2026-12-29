@@ -3,23 +3,30 @@
 
 Why this exists
 ---------------
-leak_check.py found that fold 1 (the conventional validation fold) shares 91 fsIDs
-(10.4% of clips) with the training folds 2-9: the same source recordings appear in
-both.  Evaluating on contaminated fold 1 inflates the validation signal and makes
-early stopping / best-epoch selection unreliable.
+leak_check.py found that fold 1 (the conventional validation fold) contains 91
+clips (10.4% of 873) whose source recording (fsID) also appears in training folds
+2-9.  Those 91 clips come from only 4 fsIDs — 79 are jackhammer clips from one
+recording — so after dropping them the clean validation set keeps only 41/120
+jackhammer clips.  Other folds also share recordings with each other (folds 2, 4,
+7, 8, 9); fold 10 is clean against folds 1-9.  Evaluating on contaminated fold 1
+inflates the validation signal, and the skewed clean subset makes per-class
+macro-F1 selection noisy.  For a robust estimate use the grouped CV splits below
+(see 07_grouped_cv.py), not the single clean fold alone.
 
 This script writes two files into the data directory (default: the improved
 preprocessing dir, falling back to the original dir):
 
   val_clean_fold1.json   -> {"keep_files": [...], "dropped_files": [...],
-                             "n_dropped": k, "train_folds": [...]}
+                             "n_dropped": k, "train_folds": [...],
+                             "val_class_counts": {...}}
       Fold-1 clips whose fsID does NOT occur in the training folds.
       Used by ast_lib.build_loaders(val_mode="clean") as the early-stopping /
-      best-model-selection fold.  Macro-F1 on this fold is the selection metric.
+      best-model-selection fold.  Macro-F1 on this fold is the selection metric;
+      val_class_counts surfaces the jackhammer skew.
 
   grouped_cv_splits.json -> {"splits": [...], "folds": [1..9], "n_splits": 5, "seed": s}
       Source-recording-grouped 5-fold CV over folds 1-9 (test fold 10 excluded),
-      for the robustness experiment (different train/val mixes per split).
+      for the robustness experiment / grouped CV training (07_grouped_cv.py).
 
 Usage
 -----

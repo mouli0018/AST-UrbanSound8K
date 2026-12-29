@@ -5,16 +5,17 @@ content-aware padding variants.
 Why this exists
 ---------------
 The original pipeline (Dataset_prerocessing.ipynb, run on Colab) feeds every
-UrbanSound8K clip to the AST as a (1024, 128) log-mel spectrogram, but real
-audio only fills the first ~398 frames (4 s at a 10 ms hop).  The remaining
-626 frames — 61% of every input — are zero-filled in *raw fbank space* and then
-normalized to +0.467, a "bright silence" band brighter than typical real audio.
-The pretrained AST (MIT/ast-finetuned-audioset-10-10-0.4593) saw ~10 s real
-clips on AudioSet, so this artificial band is a train/pretrain distribution
-shift.  See DIAGNOSTICS_REPORT.md.
+UrbanSound8K clip to the AST as a (1024, 128) log-mel spectrogram, but a 4 s
+waveform produces only 398 fbank frames (10 ms hop).  The remaining 626 frames
+— 61% of every input — are zero-filled in *raw fbank space* and then normalized
+to +0.467.  That is a constant, bright band near the top of the real value range
+(real frames reach ~0.99-1.48 in the stored fold-1 features; it is NOT above
+every real value).  It is still an artifact: a perfectly constant region that
+the pretrained AST (MIT/ast-finetuned-audioset-10-10-0.4593) never saw on ~10 s
+AudioSet clips.  See DIAGNOSTICS_REPORT.md for the corrected statement.
 
-Faithfulness (verified in verify_manual_pipeline.py)
-----------------------------------------------------
+Faithfulness (checked by the built-in `verify()` gate below)
+------------------------------------------------------------
 This script reproduces the *exact* AST mel pipeline:
     soundfile float32 -> mono mean -> librosa resample 16 kHz
     -> truncate / zero-pad waveform to 4 s (64000 samples)
@@ -23,31 +24,38 @@ This script reproduces the *exact* AST mel pipeline:
     -> normalize (x - (-4.2677393)) / (4.5689974 * 2)
 A manual ta_kaldi.fbank call is bit-identical (diff 0.0) to the extractor's
 internal call, and the stored Colab .pt files match to ~8.5e-5 (float noise).
+Every run checks `filler` against the stored originals before writing anything.
 
 Padding variants (fill applied to the 626 pad frames, in raw fbank space)
 -------------------------------------------------------------------------
-  filler     : 0.0                      baseline; reproduces the original files
-                                       (normalized pad band = +0.467)
-  meanfill   : per-sample mean of the clip's *audio* frames
-                                       (primary improved variant; spectrally
-                                        neutral band matching clip content)
-  edge       : replicate the last audio frame
-                                       (temporal-continuity alternative)
-  globalmean : dataset-wide mean log-mel frame (fixed "silent" template)
+  filler         : 0.0                    baseline; reproduces the original files
+                                         (normalized pad band = +0.467)
+  meanfill       : per-sample mean of the clip's *audio* frames (primary variant)
+  edge           : replicate the last audio frame (temporal continuity)
+  globalmean     : mean log-mel frame computed on the TRAINING folds only
+                   (default folds 2-9; excludes validation fold 1 and test fold 10)
+  meanfill_clean : per-sample mean fill on the GENUINE-audio fbank only, i.e.
+                   the waveform is NOT zero-padded to 4 s before the mel
+                   transform.  This also removes the log-mel floor frames
+                   (normalized -1.277) that short clips otherwise contain.
 
-"Audio frames" = the first n_audio = min(n_frames, ceil(L/160) frames, where L
-is the resampled clip length in samples.  Frames beyond n_audio are waveform
-zero-padding artifacts (log-mel floor, normalized -1.277) and are excluded from
-the fill statistic so the fill reflects genuine audio content.  The floor frames
-themselves are left untouched (we only change the feature-level pad, per the
-controlled-experiment scope).
+"Audio frames" for filler/meanfill/edge/globalmean = the first n_audio =
+min(n_frames, ceil(L/160)) frames, where L is the resampled clip length in
+samples.  Frames beyond n_audio are waveform zero-padding artifacts (log-mel
+floor) and are excluded from the fill statistic; `meanfill_clean` removes them
+entirely.  The other variants leave those floor frames untouched by design, so
+each change is isolated.
+
+The no-padding baseline (`nopad`) needs no new feature file: the first 398
+frames are identical in every variant, and ast_lib crops to them + interpolates
+the position embeddings.
 
 Outputs (same schema as the originals, loadable by ast_lib.SavedFoldDataset)
 -----------------------------------------------------------------------------
   UrbanSound8K_Preprocessed_Improved/
-      fold{k}_{variant}_processed.pt   for k in 1..10, variant in the 4 above
+      fold{k}_{variant}_processed.pt   for k in 1..10, variant in VARIANTS
       metadata.csv                     (copy, so ast_lib can read splits from here)
-      globalmean_template.npy          (cached dataset-mean log-mel frame)
+      globalmean_template.npy          (cached training-fold mean log-mel frame)
       preprocessing_manifest.json      (per-variant pad-band statistics)
 
 Usage
@@ -55,12 +63,14 @@ Usage
   python 01_preprocess_improved.py                 # all folds, all variants
   python 01_preprocess_improved.py --folds 1 2 --variants meanfill filler
   python 01_preprocess_improved.py --force         # overwrite existing files
+  python 01_preprocess_improved.py --variants globalmean --template-folds 2 3 4 5 6 7 8 9
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import shutil
 import sys
 import time
@@ -83,19 +93,49 @@ TARGET_DURATION = 4
 HOP = 160                       # Kaldi fbank hop at 16 kHz (10 ms)
 NORM_ZERO_FILL = (0.0 - MEAN) / (STD * 2)   # = 0.4670 (the artifact value)
 
-DEFAULT_ORIGINAL_DIR = Path("C:/Users/mouli/Downloads/UrbanSound8K_Preprocessed")
-DEFAULT_AUDIO_DIR = Path("C:/Users/mouli/Downloads/datasets/UrbanSound8K/audio")
-DEFAULT_IMPROVED_DIR = Path("C:/Users/mouli/Downloads/UrbanSound8K_Preprocessed_Improved")
+_HERE = Path(__file__).resolve().parent
 
-VARIANTS = ["filler", "meanfill", "edge", "globalmean"]
+
+def _resolve_dir(env_var: str, names: list[str], fallback: str) -> Path:
+    """Portable path lookup: env var -> script/cwd-relative candidates -> cwd default."""
+    value = os.environ.get(env_var)
+    if value:
+        return Path(value).expanduser()
+    for base in (_HERE, _HERE.parent, Path.cwd()):
+        for name in names:
+            cand = base / name
+            if cand.exists():
+                return cand
+    return Path.cwd() / fallback
+
+
+DEFAULT_ORIGINAL_DIR = _resolve_dir(
+    "US8K_ORIGINAL_DIR", ["UrbanSound8K_Preprocessed"], "UrbanSound8K_Preprocessed")
+DEFAULT_AUDIO_DIR = _resolve_dir(
+    "US8K_AUDIO_DIR",
+    [str(Path("datasets") / "UrbanSound8K" / "audio"),
+     str(Path("UrbanSound8K") / "audio"),
+     "audio"],
+    str(Path("datasets") / "UrbanSound8K" / "audio"))
+DEFAULT_IMPROVED_DIR = _resolve_dir(
+    "US8K_IMPROVED_DIR",
+    ["UrbanSound8K_Preprocessed_Improved", "UrbanSound8K_Preprocessed"],
+    "UrbanSound8K_Preprocessed_Improved")
+
+VARIANTS = ["filler", "meanfill", "edge", "globalmean", "meanfill_clean"]
+DEFAULT_TEMPLATE_FOLDS = list(range(2, 10))  # training folds only (val=1, test=10 excluded)
 
 
 # --------------------------------------------------------------------------- #
 #  Pipeline pieces (mirror the original notebook + the extractor exactly)
 # --------------------------------------------------------------------------- #
 
-def preprocess_audio(path: Path):
-    """Return (waveform padded/truncated to 4 s, original resampled length L)."""
+def preprocess_audio(path: Path, pad_waveform: bool = True):
+    """Return (waveform padded/truncated to 4 s, original resampled length L).
+
+    With pad_waveform=False the genuine audio (truncated to <= 4 s) is returned
+    without zero-padding, so the mel floor frames of short clips never exist.
+    """
     wav, sr = sf.read(path, dtype="float32")
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
@@ -105,7 +145,7 @@ def preprocess_audio(path: Path):
     target = SR * TARGET_DURATION
     if L > target:
         wav = wav[:target]
-    elif L < target:
+    elif L < target and pad_waveform:
         wav = np.pad(wav, (0, target - L))
     return wav, L
 
@@ -127,11 +167,17 @@ def normalize(fbank: torch.Tensor) -> torch.Tensor:
     return (fbank - MEAN) / (STD * 2)
 
 
-def decode_clip(path: Path):
-    """Decode + fbank a clip once. Returns (raw_fbank (nf,128), n_audio)."""
-    wav, L = preprocess_audio(path)
+def decode_clip(path: Path, pad_waveform: bool = True):
+    """Decode + fbank a clip once. Returns (raw_fbank (nf,128), n_audio).
+
+    pad_waveform=False is used by `meanfill_clean`: no waveform zero-padding,
+    so all returned frames are genuine audio frames (na == nf).
+    """
+    wav, L = preprocess_audio(path, pad_waveform=pad_waveform)
     raw = manual_fbank(wav)
     na = n_audio_frames(raw.shape[0], L)
+    if not pad_waveform:
+        na = min(na, raw.shape[0])
     return raw, na
 
 
@@ -154,6 +200,9 @@ def build_variant(raw: torch.Tensor, na: int, variant: str,
     elif variant == "globalmean":
         assert global_template is not None, "globalmean needs the template"
         fill = global_template.to(raw.dtype).clone()
+    elif variant == "meanfill_clean":
+        # raw comes from the un-padded genuine waveform; pad everything after it
+        fill = raw[:na].mean(dim=0)
     else:
         raise ValueError(f"unknown variant {variant}")
 
@@ -169,25 +218,35 @@ def build_variant(raw: torch.Tensor, na: int, variant: str,
     return normalize(feat), fill, na
 
 
-def compute_global_template(metadata: pd.DataFrame, audio_dir: Path,
-                            cache: Path) -> torch.Tensor:
-    """Dataset-wide mean log-mel over all genuine-audio frames (cached)."""
+def compute_global_template(metadata: pd.DataFrame, audio_dir: Path, cache: Path,
+                            template_folds: list[int] | None = None):
+    """Mean log-mel over genuine-audio frames of `template_folds` (cached).
+
+    Returns (template, regenerated). The cache stores the fold list so a stale
+    template computed with different folds (e.g. all folds, including test
+    fold 10) is transparently recomputed instead of silently reused.
+    """
+    folds = sorted(int(f) for f in (template_folds or DEFAULT_TEMPLATE_FOLDS))
     if cache.exists():
-        return torch.load(cache, map_location="cpu", weights_only=True)
+        cached = torch.load(cache, map_location="cpu", weights_only=False)
+        if isinstance(cached, dict) and cached.get("folds") == folds:
+            return cached["template"].float(), False
+        print(f"  cached {cache.name} was built with different folds; recomputing for "
+              f"folds {folds}")
     total = torch.zeros(NUM_MEL, dtype=torch.float64)
     count = 0
     t0 = time.time()
-    for fold in sorted(metadata["fold"].unique()):
+    for fold in folds:
         rows = metadata[metadata["fold"] == fold]
         for name in rows["slice_file_name"]:
             raw, na = decode_clip(audio_dir / f"fold{int(fold)}" / name)
             total += raw[:na].double().sum(dim=0)
             count += na
     template = (total / count).float()
-    torch.save(template, cache)
+    torch.save({"template": template, "folds": folds}, cache)
     print(f"  globalmean template computed in {time.time()-t0:.1f}s "
-          f"(pooled over {count} audio frames) -> {cache.name}")
-    return template
+          f"(pooled over {count} audio frames from folds {folds}) -> {cache.name}")
+    return template, True
 
 
 # --------------------------------------------------------------------------- #
@@ -234,6 +293,9 @@ def main():
     ap.add_argument("--folds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--variants", nargs="+", default=VARIANTS,
                     choices=VARIANTS)
+    ap.add_argument("--template-folds", type=int, nargs="+", default=DEFAULT_TEMPLATE_FOLDS,
+                    help="folds used to compute the globalmean template (default: training "
+                         "folds 2-9; never include validation/test folds in a templated feature)")
     ap.add_argument("--force", action="store_true",
                     help="regenerate files that already exist")
     args = ap.parse_args()
@@ -250,37 +312,51 @@ def main():
 
     # globalmean template (cached; only needed if that variant is requested)
     template = None
+    template_regenerated = False
     if "globalmean" in args.variants:
-        template = compute_global_template(metadata, args.audio_dir,
-                                           args.out_dir / "globalmean_template.npy")
+        template, template_regenerated = compute_global_template(
+            metadata, args.audio_dir, args.out_dir / "globalmean_template.npy",
+            template_folds=args.template_folds)
 
     manifest = {"generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "sr": SR, "mean": MEAN, "std": STD, "num_mel": NUM_MEL,
                 "max_len": MAX_LEN, "norm_zero_fill": round(NORM_ZERO_FILL, 4),
                 "variants": args.variants, "folds": args.folds,
+                "template_folds": sorted(int(f) for f in args.template_folds)
+                if "globalmean" in args.variants else None,
                 "pad_band_stats": {}}
 
     total_clips = 0
     t_start = time.time()
+    need_clean = "meanfill_clean" in args.variants
     for fold in args.folds:
         rows = metadata[metadata["fold"] == fold].reset_index(drop=True)
         print(f"\n=== fold {fold} ({len(rows)} clips) ===")
 
-        # decode + fbank each clip ONCE, then fill every requested variant
-        clips = [decode_clip(args.audio_dir / f"fold{fold}" / name)
-                 for name in rows["slice_file_name"]]
+        # decode + fbank each clip ONCE per waveform mode, then fill every variant
+        clips = []
+        for name in rows["slice_file_name"]:
+            path = args.audio_dir / f"fold{fold}" / name
+            raw, na = decode_clip(path)
+            clean = decode_clip(path, pad_waveform=False) if need_clean else None
+            clips.append((raw, na, clean))
 
         for variant in args.variants:
             feats = np.empty((len(rows), MAX_LEN, NUM_MEL), dtype=np.float32)
             pad_means = np.empty(len(rows), dtype=np.float32)
-            for j, (raw, na) in enumerate(clips):
-                feat, fill, _ = build_variant(raw, na, variant, template)
+            for j, (raw, na, clean) in enumerate(clips):
+                if variant == "meanfill_clean":
+                    raw_j, na_j = clean
+                else:
+                    raw_j, na_j = raw, na
+                feat, fill, _ = build_variant(raw_j, na_j, variant, template)
                 feats[j] = feat.numpy()
-                # all 626 pad frames are identical (= fill), so the pad-band
-                # mean equals the normalized fill value
+                # the pad band is constant (= fill), so the pad-band mean equals
+                # the normalized fill value
                 pad_means[j] = normalize(fill.unsqueeze(0)).mean().item()
             out = args.out_dir / f"fold{fold}_{variant}_processed.pt"
-            if out.exists() and not args.force:
+            force_this = args.force or (variant == "globalmean" and template_regenerated)
+            if out.exists() and not force_this:
                 print(f"  {out.name}: exists, skipping (use --force to overwrite)")
             else:
                 torch.save({"features": torch.from_numpy(feats),

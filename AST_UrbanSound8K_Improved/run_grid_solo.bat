@@ -5,14 +5,15 @@ REM  Standalone ablation-grid launcher  --  RUN THIS WITH STRATA OFF
 REM
 REM  Uses the full GPU (Strata closed): AdamW, no gradient checkpointing,
 REM  batch 8 x grad-accum 2 = effective batch 16 (the paper protocol).
-REM  All 8 arms use identical settings, so the padding comparison stays fair.
+REM  All arms use identical settings, so the padding comparison stays fair.
 REM
 REM  - Finished arms (result.json exists) are skipped.
 REM  - Interrupted arms resume from their last checkpoint automatically.
 REM  - Stale checkpoints from a different config are archived, not crashed on.
 REM  - A crashed attempt is retried up to 8 times, 30 s apart.
 REM ============================================================================
-cd /d "C:\Users\mouli\Downloads\AST_UrbanSound8K_Improved"
+REM Run from this script's own folder, wherever the repo/folder is cloned.
+cd /d "%~dp0"
 
 REM --- sanity check: the fast path needs >= 4 GB free GPU memory ---
 set FREE=0
@@ -62,10 +63,8 @@ echo  Measuring latency / VRAM / energy per finished arm (05)
 echo ============================================================
 for /d %%D in ("ablation_runs\*_seed*") do (
     if exist "%%D\result.json" (
-        for /f "tokens=1 delims=_" %%V in ("%%~nD") do (
-            echo --- %%D ---
-            python -u 05_measure_latency_vram.py --model-dir "%%D\model" --variant %%V --out "%%D\latency_report.json"
-        )
+        echo --- %%D ---
+        python -u 05_measure_latency_vram.py --model-dir "%%D\model" --out "%%D\latency_report.json"
     )
 )
 

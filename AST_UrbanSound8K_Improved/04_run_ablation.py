@@ -6,12 +6,19 @@ leakage-free val fold 1, macro-F1 selection, class-weighted loss) across every
 padding variant and seed, and writes a summary table for the paper.
 
 Each run gets its own checkpoint / model / paper directory under --out-root so
-nothing is overwritten and runs can be inspected individually.
+nothing is overwritten and runs can be inspected individually.  Every arm calls
+ast_lib.export_results(), which saves the best-checkpoint model (model/),
+training curves, history, per-class metrics and confusion matrices (paper/) so
+05_measure_latency_vram.py can load the exported model.
+
+Variants:
+  filler, meanfill, edge, globalmean, meanfill_clean  (padding fills)
+  nopad  (no padding: first 398 frames + interpolated position embeddings)
 
 Usage
 -----
-  # full grid (overnight): 4 variants x 2 seeds
-  python 04_run_ablation.py --variants filler meanfill edge globalmean --seeds 42 43
+  # full grid (overnight): 6 variants x 2 seeds
+  python 04_run_ablation.py --seeds 42 43
 
   # smoke test first (2 epochs, single arm, separate output root)
   python 04_run_ablation.py --variants meanfill --seeds 42 --epochs 2 --out-root ./smoke
@@ -66,6 +73,10 @@ def run_one(cfg: ast_lib.TrainConfig, device: torch.device, out_root: Path) -> d
         cfg, device, train_loader, val_loader, cw)
     test_metrics = ast_lib.evaluate(model, test_loader, device)
     elapsed = time.time() - t0
+    # Saves model/ (best checkpoint) + paper/ tables/figures, and gives 05 a model to load.
+    ast_lib.export_results(cfg, model, history, best_metric, best_epoch,
+                           test_metrics, device,
+                           extra={"protocol": "single split (folds 2-9 / clean fold 1 / fold 10)"})
 
     row = {
         "variant": cfg.variant,
@@ -94,8 +105,8 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", type=Path, default=ast_lib.DEFAULT_IMPROVED_DIR)
     ap.add_argument("--out-root", type=Path, default=Path("./ablation_runs"))
-    ap.add_argument("--variants", nargs="+", default=["filler", "meanfill", "edge", "globalmean"],
-                    choices=["filler", "meanfill", "edge", "globalmean", "original"])
+    ap.add_argument("--variants", nargs="+", default=list(ast_lib.ALL_VARIANTS),
+                    choices=list(ast_lib.ALL_VARIANTS) + ["original"])
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
     ap.add_argument("--epochs", type=int, default=15, help="override epoch budget (smoke tests)")
     ap.add_argument("--train-folds", type=int, nargs="+", default=list(range(2, 10)))

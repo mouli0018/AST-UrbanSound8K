@@ -1,0 +1,14 @@
+# Tested with Python 3.12, torch 2.14.1+cu130, torchaudio 2.11.1, transformers 5.27.1
+torch
+torchaudio
+transformers
+accelerate
+soundfile
+librosa
+pandas
+scikit-learn
+matplotlib
+numpy
+requests
+tqdm
+jupyter
